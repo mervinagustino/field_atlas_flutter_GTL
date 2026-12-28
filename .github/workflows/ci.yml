@@ -1,0 +1,162 @@
+# This workflow uses actions that are not certified by GitHub.
+# They are provided by a third-party and are governed by
+# separate terms of service, privacy policy, and support
+# documentation.
+
+name: Flutter CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Test FastAPI backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt
+      - name: Run backend tests
+        run: PYTHONPATH=backend pytest -q backend/tests
+
+  standalone-backend:
+    name: Test zero-dependency Windows backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Detect source root
+        id: project-root
+        shell: bash
+        run: |
+          if [[ -f backend/standalone_server.py ]]; then
+            echo "path=." >> "$GITHUB_OUTPUT"
+          elif [[ -f FieldAtlas-v8.3.4-source/backend/standalone_server.py ]]; then
+            echo "path=FieldAtlas-v8.3.4-source" >> "$GITHUB_OUTPUT"
+          else
+            echo "Could not find backend/standalone_server.py" >&2
+            exit 1
+          fi
+      - name: Compile standalone backend
+        working-directory: ${{ steps.project-root.outputs.path }}
+        run: python -m py_compile backend/standalone_server.py
+      - name: Start backend and check health/docs
+        working-directory: ${{ steps.project-root.outputs.path }}
+        shell: bash
+        run: |
+          tmp_db="${RUNNER_TEMP}/fieldatlas-ci.sqlite3"
+          FIELDATLAS_DB="$tmp_db" FIELDATLAS_PORT=18780 python backend/standalone_server.py > "${RUNNER_TEMP}/fieldatlas-backend.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..30}; do
+            curl --fail --silent http://127.0.0.1:18780/health >/dev/null && break
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:18780/health | grep -q '"status": "ok"'
+          curl --fail --silent http://127.0.0.1:18780/docs | grep -q 'api/v1/auth/login'
+
+  flutter:
+    name: Analyze, test, and build Android debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Detect source root
+        id: project-root
+        shell: bash
+        run: |
+          if [[ -f field_atlas_flutter/pubspec.yaml ]]; then
+            echo "path=." >> "$GITHUB_OUTPUT"
+          elif [[ -f FieldAtlas-v8.3.4-source/field_atlas_flutter/pubspec.yaml ]]; then
+            echo "path=FieldAtlas-v8.3.4-source" >> "$GITHUB_OUTPUT"
+          else
+            echo "Could not find field_atlas_flutter/pubspec.yaml at repository root or in FieldAtlas-v8.3.4-source/" >&2
+            exit 1
+          fi
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+          cache-dependency-path: ${{ steps.project-root.outputs.path }}/field_atlas_flutter/pubspec.yaml
+
+      - name: Resolve app dependencies
+        working-directory: ${{ steps.project-root.outputs.path }}/field_atlas_flutter
+        run: flutter pub get
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.0
+
+      - name: Generate Gradle wrapper (wrapper scripts were not included in source ZIP)
+        working-directory: ${{ steps.project-root.outputs.path }}/field_atlas_flutter/android
+        run: |
+          printf 'flutter.sdk=%s\n' "$FLUTTER_ROOT" > local.properties
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" >> local.properties
+          gradle wrapper --gradle-version 9.5.0
+
+      - name: Check Dart formatting
+        working-directory: ${{ steps.project-root.outputs.path }}/field_atlas_flutter
+        run: dart format --output=none --set-exit-if-changed lib test
+
+      - name: Resolve local plugin dependencies
+        working-directory: ${{ steps.project-root.outputs.path }}/packages/bluetooth_serial_android
+        run: flutter pub get
+
+      - name: Check plugin Dart formatting
+        working-directory: ${{ steps.project-root.outputs.path }}/packages/bluetooth_serial_android
+        run: dart format --output=none --set-exit-if-changed lib
+
+      - name: Analyze Bluetooth plugin
+        working-directory: ${{ steps.project-root.outputs.path }}/packages/bluetooth_serial_android
+        run: flutter analyze --fatal-infos
+
+      - name: Analyze Flutter app
+        working-directory: ${{ steps.project-root.outputs.path }}/field_atlas_flutter
+        run: flutter analyze --fatal-infos
+
+      - name: Run Flutter tests
+        working-directory: ${{ steps.project-root.outputs.path }}/field_atlas_flutter
+        run: flutter test --reporter expanded
+
+      - name: Run Android plugin unit tests
+        working-directory: ${{ steps.project-root.outputs.path }}/field_atlas_flutter/android
+        run: ./gradlew :bluetooth_serial_android:testDebugUnitTest
+
+      - name: Build Android debug APK
+        working-directory: ${{ steps.project-root.outputs.path }}/field_atlas_flutter
+        run: flutter build apk --debug
+
+      - name: Upload debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: field-atlas-debug-apk
+          path: ${{ steps.project-root.outputs.path }}/field_atlas_flutter/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
